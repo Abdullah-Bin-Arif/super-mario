@@ -1,96 +1,107 @@
-; =========================================================================
-; timer.asm - PIT timer (24 Hz) install/restore, timer IRQ, frame sync
-; Included from main.asm. No code outside procedures, no ORG in this file.
-; =========================================================================
-; TEAM OWNERSHIP (Project Guide): Hassan - Module 8 (timer interrupt and frame timing).
+; MODULE 8 : TIMER AND GAME CLOCK - PIT runs at 30 Hz, BIOS clock still gets 18.2 ticks a second
+; saves the old INT 8 vector, installs TimerISR, sets PIT to 30 Hz
+InstallTimerHandler:
+        push    ax
+        push    bx
+        push    dx
+        push    es
+        mov     ax, 0x3508
+        int     0x21
+        mov     [old_timer_isr], bx
+        mov     [old_timer_isr+2], es
+        mov     dx, TimerISR
+        mov     ax, 0x2508
+        int     0x21
+        cli
+        mov     al, 0x36
+        out     0x43, al
+        mov     ax, PIT_DIVISOR
+        out     0x40, al
+        mov     al, ah
+        out     0x40, al
+        sti
+        pop     es
+        pop     dx
+        pop     bx
+        pop     ax
+        ret
 
-; Name: install_timer
-; Purpose: Configure the PIT for game ticks and install IRQ0 handling.
-; Inputs: DS = program data segment.
-; Outputs: Stores the old INT 08h vector and sets timer_installed.
-; Registers changed: AX, BX, DX.
-install_timer:
-    push ds
-    push es
-    mov ax, 3508h
-    int 21h
-    mov [old_int08_off], bx
-    mov [old_int08_seg], es
+; sets PIT back to 18.2 Hz and restores INT 8
+RestoreTimerHandler:
+        push    ax
+        push    dx
+        push    ds
+        cli
+        mov     al, 0x36
+        out     0x43, al
+        xor     al, al
+        out     0x40, al
+        out     0x40, al
+        sti
+        mov     dx, [old_timer_isr]
+        mov     ax, [old_timer_isr+2]
+        mov     ds, ax
+        mov     ax, 0x2508
+        int     0x21
+        pop     ds
+        pop     dx
+        pop     ax
+        ret
 
-    cli
-    mov al, 36h
-    out 43h, al
-    mov ax, PIT_DIVISOR
-    out 40h, al
-    mov al, ah
-    out 40h, al
+; counts ticks and chains to the BIOS about 18 times a second
+TimerISR:
+        push    ax
+        push    ds
+        mov     ax, cs
+        mov     ds, ax
+        inc     word [timer_ticks]
+        add     word [bios_tick_acc], PIT_DIVISOR
+        jc      .chain
+        mov     al, 0x20
+        out     0x20, al
+        pop     ds
+        pop     ax
+        iret
+.chain:
+        pop     ds
+        pop     ax
+        jmp     far [cs:old_timer_isr]
 
-    push cs
-    pop ds
-    mov dx, timer_irq
-    mov ax, 2508h
-    int 21h
-    mov byte [timer_installed], 1
-    sti
-    pop es
-    pop ds
-    ret
+; waits for the next timer tick
+WaitForTick:
+        push    ax
+.wait:
+        mov     ax, [timer_ticks]
+        cmp     ax, [last_tick]
+        je      .wait
+        sub     ax, [last_tick]
+        cmp     ax, 5
+        jbe     .store
+        mov     ax, 5
+.store:
+        mov     [elapsed_ticks], ax
+        mov     ax, [timer_ticks]
+        mov     [last_tick], ax
+        pop     ax
+        ret
 
-; Name: restore_timer
-; Purpose: Restore the default PIT rate and the prior IRQ0 handler.
-; Inputs: Saved INT 08h vector and timer_installed.
-; Outputs: Restores the vector and clears timer_installed.
-; Registers changed: AX, DX.
-restore_timer:
-    cmp byte [timer_installed], 0
-    je .done
-    push ds
-    cli
-    mov al, 36h
-    out 43h, al
-    xor al, al
-    out 40h, al
-    out 40h, al
-
-    mov dx, [old_int08_off]
-    mov ax, [old_int08_seg]
-    mov ds, ax
-    mov ax, 2508h
-    int 21h
-    sti
-    pop ds
-    mov byte [timer_installed], 0
+; counts down the level clock and invulnerability timer
+UpdateClock:
+        push    ax
+        mov     ax, [elapsed_ticks]
+        add     [clock_ticks], ax
+.second:
+        cmp     word [clock_ticks], TICKS_PER_SECOND
+        jb      .invulnerable
+        sub     word [clock_ticks], TICKS_PER_SECOND
+        cmp     word [time_left], 0
+        je      .second
+        dec     word [time_left]
+        jmp     .second
+.invulnerable:
+        cmp     byte [hero_invuln_timer], 0
+        je      .done
+        dec     byte [hero_invuln_timer]
 .done:
-    ret
-
-; Name: timer_irq
-; Purpose: Count a hardware tick and call the BIOS timer at its normal rate.
-; Inputs: IRQ0 and saved INT 08h vector.
-; Outputs: Updates tick counters and acknowledges or chains the interrupt.
-; Registers changed: None (preserved before chaining).
-timer_irq:
-    push ax
-    inc word [cs:pit_ticks]
-    add word [cs:pit_acc], PIT_DIVISOR
-    jc .chain_bios
-    mov al, 20h
-    out 20h, al
-    pop ax
-    iret
-.chain_bios:
-    pop ax
-    jmp far [cs:old_int08_off]
-
-; Name: wait_frame_tick
-; Purpose: Wait for the next hardware tick before advancing a frame.
-; Inputs: pit_ticks and enabled interrupts.
-; Outputs: Increments global_frame.
-; Registers changed: AX.
-wait_frame_tick:
-    mov ax, [pit_ticks]
-.spin:
-    hlt
-    cmp ax, [pit_ticks]
-    je .spin
-    inc word [global_frame]
-    ret
+        pop     ax
+        ret

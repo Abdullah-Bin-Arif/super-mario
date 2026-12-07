@@ -1,288 +1,552 @@
-; =========================================================================
-; HUD DRAWING AND DISPLAY HELPERS
-; Extracted unchanged from graphics.asm.
-; =========================================================================
-; TEAM OWNERSHIP (Project Guide): Hassan - Module 13 (score, coins, timer and HUD rendering).
+; MODULE 13 : SCORE, HEALTH, LIVES, TEXT AND HUD
+; adds points to the 32-bit score, max 999,999
+AddScore:
+        push    bp
+        mov     bp, sp
+        push    ax
+        mov     ax, [bp+4]
+        add     [score_lo], ax
+        adc     word [score_hi], 0
+        cmp     word [score_hi], MAX_SCORE_HI
+        jb      .done
+        ja      .clamp
+        cmp     word [score_lo], MAX_SCORE_LO
+        jbe     .done
+.clamp:
+        mov     word [score_hi], MAX_SCORE_HI
+        mov     word [score_lo], MAX_SCORE_LO
+.done:
+        pop     ax
+        pop     bp
+        ret     2
 
-; Name: draw_hud
-; Purpose: Draw score, coins, world, time, and lives.
-; Inputs: HUD values and buffer_seg.
-; Outputs: Writes the HUD into the off-screen frame.
-; Registers changed: None.
-draw_hud:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    xor ax, ax
-    xor bx, bx
-    mov cx, 320
-    mov dx, 15
-    FILL_RECT 33
+; AddScore plus a small number that rises from where it happened.
+AddScoreWithPopup:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    word [bp+8]
+        call    AddScore
+        mov     ax, FX_POPUP
+        push    ax
+        push    word [bp+6]
+        push    word [bp+4]
+        push    word [bp+8]
+        call    SpawnEffect
+        pop     ax
+        pop     bp
+        ret     6
 
-    xor ax, ax
-    mov bx, 15
-    mov cx, 320
-    mov dx, 1
-    FILL_RECT 18
+; one more life, but never more than 99.
+AddLife:
+        push    ax
+        cmp     word [lives], MAX_LIVES
+        jae     .done
+        inc     word [lives]
+        mov     ax, SOUND_ONE_UP
+        push    ax
+        call    PlaySound
+.done:
+        pop     ax
+        ret
 
-    mov dh, 0
-    mov dl, 1
-    mov bl, 8
-    mov si, hud_lbl_score
-    call print_at_color
+; copies the BIOS 8x8 font into font_data
+CopyBiosFont:
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    bp
+        push    ds
+        push    es
+        mov     ax, 0x1130
+        mov     bh, 0x03
+        int     0x10
+        mov     si, bp
+        mov     ax, es
+        mov     ds, ax
+        mov     ax, cs
+        mov     es, ax
+        mov     di, font_data
+        mov     cx, 128*8
+        cld
+        rep     movsb
+        pop     es
+        pop     ds
+        pop     bp
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        ret
 
-    mov dl, 9
-    mov si, hud_lbl_coins
-    call print_at_color
+; draws one 8x8 character at any scale
+DrawGlyph:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        push    es
+        mov     si, [bp+8]
+        cmp     word [bp+4], 1
+        jne     .scaled
 
-    mov dl, 16
-    mov si, hud_lbl_world
-    call print_at_color
+        ; scale 1: the whole letter must be on the screen
+        cmp     word [bp+12], SCREEN_WIDTH-8
+        ja      .done
+        cmp     word [bp+10], SCREEN_HEIGHT-8
+        ja      .done
+        push    word [bp+12]
+        push    word [bp+10]
+        call    CalcOffset
+        mov     di, ax
+        mov     es, [frame_buffer_seg]
+        mov     al, [bp+6]
+        mov     dx, 8
+.fast_row:
+        mov     bl, [si]
+        inc     si
+        mov     cx, di
+.fast_pixel:
+        or      bl, bl
+        jz      .fast_row_done
+        shl     bl, 1
+        jnc     .fast_skip
+        mov     [es:di], al
+.fast_skip:
+        inc     di
+        jmp     .fast_pixel
+.fast_row_done:
+        mov     di, cx
+        add     di, SCREEN_WIDTH
+        dec     dx
+        jnz     .fast_row
+        jmp     .done
 
-    mov dl, 23
-    mov si, hud_lbl_time
-    call print_at_color
+        ; bigger scale: FillRect for every set bit (it clips)
+.scaled:
+        mov     dx, [bp+10]
+        mov     bh, 8
+.big_row:
+        mov     bl, [si]
+        inc     si
+        mov     ax, [bp+12]
+        mov     ch, 8
+.big_pixel:
+        shl     bl, 1
+        jnc     .big_skip
+        push    ax
+        push    dx
+        push    word [bp+4]
+        push    word [bp+4]
+        push    word [bp+6]
+        call    FillRect
+.big_skip:
+        add     ax, [bp+4]
+        dec     ch
+        jnz     .big_pixel
+        add     dx, [bp+4]
+        dec     bh
+        jnz     .big_row
+.done:
+        pop     es
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret     10
 
-    mov dl, 29
-    mov si, hud_lbl_lives
-    call print_at_color
+; draws a 0-ended text
+DrawText:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+        push    si
+        mov     si, [bp+8]
+        mov     bx, [bp+12]
+        mov     cl, 3
+.next_char:
+        mov     al, [si]
+        cmp     al, 0
+        je      .done
+        and     ax, 0x007F
+        shl     ax, cl
+        add     ax, font_data
+        push    bx
+        push    word [bp+10]
+        push    ax
+        push    word [bp+6]
+        push    word [bp+4]
+        call    DrawGlyph
+        mov     ax, [bp+4]
+        shl     ax, cl
+        add     bx, ax
+        inc     si
+        jmp     .next_char
+.done:
+        pop     si
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret     10
 
-    mov dh, 1
-    mov dl, 1
-    mov bl, 36
-    call draw_score_6digit
+; counts the characters of a 0 ended text.
+StringLength:
+        push    bp
+        mov     bp, sp
+        push    si
+        mov     si, [bp+4]
+        xor     ax, ax
+.count:
+        cmp     byte [si], 0
+        je      .done
+        inc     ax
+        inc     si
+        jmp     .count
+.done:
+        pop     si
+        pop     bp
+        ret     2
 
-    mov word [draw_x], 9 * 8
-    mov word [draw_y], 8
-    mov si, spr_hud_coin
-    call blit_8x8_hud
+; draws text centred on the screen
+DrawTextCentered:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    cx
+        push    dx
+        push    word [bp+8]
+        call    StringLength
+        mov     cl, 3
+        shl     ax, cl
+        mul     word [bp+4]
+        mov     dx, SCREEN_WIDTH
+        sub     dx, ax
+        sar     dx, 1
+        push    dx
+        push    word [bp+10]
+        push    word [bp+8]
+        push    word [bp+6]
+        push    word [bp+4]
+        call    DrawText
+        pop     dx
+        pop     cx
+        pop     ax
+        pop     bp
+        ret     8
 
-    mov dh, 1
-    mov dl, 11
-    mov bl, 25
-    xor ax, ax
-    mov al, [coins]
-    mov cx, 2
-    call draw_uint_padded
+; converts a 32-bit number to decimal text
+NumberToText:
+        push    bp
+        mov     bp, sp
+        push    bx
+        push    cx
+        push    dx
+        push    si
+        push    di
+        mov     si, [bp+8]
+        mov     di, [bp+6]
+        mov     bx, 10
+        xor     cx, cx
+.divide:
+        mov     ax, di
+        xor     dx, dx
+        div     bx
+        mov     di, ax
+        mov     ax, si
+        div     bx
+        mov     si, ax
+        push    dx
+        inc     cx
+        mov     ax, si
+        or      ax, di
+        jnz     .divide
+        cmp     cx, [bp+4]
+        jb      .divide
+        mov     di, number_buffer
+.store:
+        pop     ax
+        add     al, '0'
+        mov     [di], al
+        inc     di
+        loop    .store
+        mov     byte [di], 0
+        mov     ax, number_buffer
+        pop     di
+        pop     si
+        pop     dx
+        pop     cx
+        pop     bx
+        pop     bp
+        ret     6
 
-    mov dh, 1
-    mov dl, 17
-    mov bl, 8
-    mov si, hud_val_world
-    call print_at_color
+; NumberToText followed by DrawText at scale 1.
+DrawNumber:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    word [bp+10]
+        push    word [bp+8]
+        push    word [bp+6]
+        call    NumberToText
+        push    word [bp+14]
+        push    word [bp+12]
+        push    ax
+        push    word [bp+4]
+        mov     ax, 1
+        push    ax
+        call    DrawText
+        pop     ax
+        pop     bp
+        ret     12
 
-    mov ax, [game_seconds]
-    cmp ax, 100
-    jae .draw_time_normal
-    test byte [global_frame], 08h
-    jnz .skip_time_blink
-    mov bl, 9
-    jmp .draw_time_val
-.draw_time_normal:
-    mov bl, 8
-.draw_time_val:
-    mov dh, 1
-    mov dl, 23
-    mov cx, 3
-    call draw_uint_padded
-.skip_time_blink:
+; draws HUD labels once and saves them
+PrepareHudLabels:
+        push    ax
+        push    cx
+        push    si
+        push    di
+        push    ds
+        push    es
+        mov     ax, COL_BLACK
+        push    ax
+        call    ClearFrameBuffer
+        mov     ax, 8
+        push    ax
+        mov     ax, str_hud_score
+        push    ax
+        call    DrawHudLabel
+        mov     ax, 64
+        push    ax
+        mov     ax, str_hud_coins
+        push    ax
+        call    DrawHudLabel
+        mov     ax, 120
+        push    ax
+        mov     ax, str_hud_world
+        push    ax
+        call    DrawHudLabel
+        mov     ax, 176
+        push    ax
+        mov     ax, str_hud_time
+        push    ax
+        call    DrawHudLabel
+        mov     ax, 216
+        push    ax
+        mov     ax, str_hud_lives
+        push    ax
+        call    DrawHudLabel
+        mov     ax, 264
+        push    ax
+        mov     ax, str_hud_health
+        push    ax
+        call    DrawHudLabel
+        mov     ax, cs
+        mov     es, ax
+        mov     di, hud_labels_image
+        mov     ax, [frame_buffer_seg]
+        mov     ds, ax
+        xor     si, si
+        mov     cx, (SCREEN_WIDTH*8)/2
+        cld
+        rep     movsw
+        pop     es
+        pop     ds
+        pop     di
+        pop     si
+        pop     cx
+        pop     ax
+        ret
 
-    mov dh, 1
-    mov dl, 29
-    mov bl, 8
-    mov si, hud_val_x
-    call print_at_color
+; draws the HUD labels and values
+DrawHud:
+        push    ax
+        push    cx
+        push    si
+        push    di
+        push    es
+        mov     es, [frame_buffer_seg]
+        xor     di, di
+        mov     si, hud_labels_image
+        mov     cx, (SCREEN_WIDTH*8)/2
+        cld
+        rep     movsw
+        pop     es
+        pop     di
+        pop     si
+        xor     ax, ax
+        push    ax
+        mov     ax, 8
+        push    ax
+        mov     ax, SCREEN_WIDTH
+        push    ax
+        mov     ax, 8
+        push    ax
+        mov     ax, COL_BLACK
+        push    ax
+        call    FillRect
 
-    mov dh, 1
-    mov dl, 30
-    mov bl, 12
-    xor ax, ax
-    mov al, [lives]
-    mov cx, 2
-    call draw_uint_padded
+        ; values on the second line (y = 8)
+        mov     ax, 8
+        push    ax
+        push    ax
+        push    word [score_lo]
+        push    word [score_hi]
+        mov     ax, 6
+        push    ax
+        mov     ax, COL_WHITE
+        push    ax
+        call    DrawNumber
 
-    mov word [draw_x], 282
-    mov word [draw_y], 4
-    mov si, spr_heart_full
-    cmp byte [game_state], ST_DYING
-    jne .draw_h1
-    mov si, spr_heart_empty
-.draw_h1:
-    call blit_8x8_hud
+        mov     ax, 64
+        push    ax
+        mov     ax, str_x
+        push    ax
+        call    DrawHudValue
+        mov     ax, 72
+        push    ax
+        mov     ax, 8
+        push    ax
+        push    word [coins]
+        xor     ax, ax
+        push    ax
+        mov     ax, 2
+        push    ax
+        mov     ax, COL_WHITE
+        push    ax
+        call    DrawNumber
 
-    mov word [draw_x], 294
-    mov word [draw_y], 4
-    mov si, spr_heart_empty
-    cmp byte [power_state], 1
-    jne .draw_h2
-    mov si, spr_heart_full
-.draw_h2:
-    call blit_8x8_hud
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
+        mov     ax, 128
+        push    ax
+        mov     ax, str_world_number
+        push    ax
+        call    DrawHudValue
 
-; Name: blit_8x8_hud
-; Purpose: Draw an 8x8 HUD sprite with color 0 transparent.
-; Inputs: draw_x, draw_y, DS:SI = 64-byte sprite.
-; Outputs: Draws the icon in the off-screen frame.
-; Registers changed: None.
-blit_8x8_hud:
-    push ax
-    push cx
-    push dx
-    push si
-    push di
-    push es
+        mov     cx, COL_WHITE
+        cmp     word [time_left], HURRY_TIME
+        jae     .time_colour_ok
+        test    word [frame_counter], 8
+        jz      .time_colour_ok
+        mov     cx, COL_RED
+.time_colour_ok:
+        mov     ax, 176
+        push    ax
+        mov     ax, 8
+        push    ax
+        push    word [time_left]
+        xor     ax, ax
+        push    ax
+        mov     ax, 3
+        push    ax
+        push    cx
+        call    DrawNumber
 
-    mov ax, [buffer_seg]
-    mov es, ax
+        mov     ax, 216
+        push    ax
+        mov     ax, str_x
+        push    ax
+        call    DrawHudValue
+        mov     ax, 224
+        push    ax
+        mov     ax, 8
+        push    ax
+        push    word [lives]
+        xor     ax, ax
+        push    ax
+        mov     ax, 1
+        push    ax
+        mov     ax, COL_WHITE
+        push    ax
+        call    DrawNumber
 
-    mov ax, [draw_y]
-    mov di, 320
-    mul di
-    add ax, [draw_x]
-    mov di, ax
+        mov     ax, 272
+        push    ax
+        mov     ax, 1
+        push    ax
+        call    DrawHeart
+        mov     ax, 284
+        push    ax
+        mov     ax, 2
+        push    ax
+        call    DrawHeart
+        pop     cx
+        pop     ax
+        ret
 
-    mov dx, 8
-.rloop:
-    mov cx, 8
-.cloop:
-    lodsb
-    or al, al
-    jz .skip
-    mov [es:di], al
-.skip:
-    inc di
-    loop .cloop
-    add di, 312
-    dec dx
-    jnz .rloop
+; HUD text in yellow on line 0 (labels) or white on line 8 (values).
+DrawHudLabel:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    word [bp+6]
+        xor     ax, ax
+        push    ax
+        push    word [bp+4]
+        mov     ax, COL_YELLOW
+        push    ax
+        mov     ax, 1
+        push    ax
+        call    DrawText
+        pop     ax
+        pop     bp
+        ret     4
 
-    pop es
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop ax
-    ret
+DrawHudValue:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    word [bp+6]
+        mov     ax, 8
+        push    ax
+        push    word [bp+4]
+        mov     ax, COL_WHITE
+        push    ax
+        mov     ax, 1
+        push    ax
+        call    DrawText
+        pop     ax
+        pop     bp
+        ret     4
 
-; =========================================================================
-; BIOS 8x8 TEXT & NUMBER RENDERING INTO OFF-SCREEN BUFFER
-; =========================================================================
-
-; Name: draw_uint_padded
-; Purpose: Draw an unsigned integer padded on the left with zeroes.
-; Inputs: AX = value, CX = digit count (1–7), DH/DL = row/column, BL = color.
-; Outputs: Draws the formatted number in the off-screen frame.
-; Registers changed: None.
-draw_uint_padded:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-
-    mov [num_row], dh
-    mov [num_col], dl
-    mov [num_color], bl
-
-    mov di, num_buf
-    add di, cx
-    mov byte [di], 0
-    dec di
-
-    mov bx, 10
-.div_loop:
-    xor dx, dx
-    div bx
-    add dl, '0'
-    mov [di], dl
-    dec di
-    loop .div_loop
-
-    mov dh, [num_row]
-    mov dl, [num_col]
-    mov bl, [num_color]
-    mov si, num_buf
-    call print_at_color
-
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
-
-; Name: draw_score_6digit
-; Purpose: Draw the current score with six digits.
-; Inputs: DH/DL = row/column, BL = color.
-; Outputs: Draws the current score in the off-screen frame.
-; Registers changed: None.
-draw_score_6digit:
-    push si
-    mov si, score_lo
-    call draw_score_at
-    pop si
-    ret
-
-; Name: draw_score_at
-; Purpose: Draw a six-digit score from the supplied address.
-; Inputs: DS:SI = low/high score words, DH/DL = row/column, BL = color.
-; Outputs: Draws the formatted score in the off-screen frame.
-; Registers changed: None.
-draw_score_at:
-    push ax
-    push bx
-    push cx
-    push dx
-    push si
-    push di
-
-    mov [num_row], dh
-    mov [num_col], dl
-    mov [num_color], bl
-
-    mov ax, [si]
-    mov dx, [si + 2]
-    mov di, num_buf + 6
-    mov byte [di], 0
-    dec di
-    mov cx, 6
-    mov bx, 10
-
-.div32_loop:
-    push cx
-    mov cx, ax
-    mov ax, dx
-    xor dx, dx
-    div bx
-    xchg ax, cx
-    div bx
-    add dl, '0'
-    mov [di], dl
-    dec di
-    mov dx, cx
-    pop cx
-    loop .div32_loop
-
-    mov dh, [num_row]
-    mov dl, [num_col]
-    mov bl, [num_color]
-    mov si, num_buf
-    call print_at_color
-
-    pop di
-    pop si
-    pop dx
-    pop cx
-    pop bx
-    pop ax
-    ret
+; draws a full or empty HUD heart
+DrawHeart:
+        push    bp
+        mov     bp, sp
+        push    ax
+        push    bx
+        push    cx
+        mov     bx, glyph_heart_full
+        mov     cx, COL_RED
+        mov     al, [hero_hp]
+        cmp     al, [bp+4]
+        jae     .picked
+        mov     bx, glyph_heart_empty
+        mov     cx, COL_GREY
+.picked:
+        push    word [bp+6]
+        mov     ax, 8
+        push    ax
+        push    bx
+        push    cx
+        mov     ax, 1
+        push    ax
+        call    DrawGlyph
+        pop     cx
+        pop     bx
+        pop     ax
+        pop     bp
+        ret     4
